@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EEG Viewer — EDF</title>
+<style>
+:root{color-scheme:light;--bg:#f4f6f9;--panel:#ffffff;--line:#cbd5e1;--text:#1e293b;--muted:#64748b;--accent:#0f766e}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,Segoe UI,Arial,sans-serif;display:flex;flex-direction:column;min-height:100vh}
+header{padding:22px clamp(16px,4vw,44px);border-bottom:1px solid var(--line);background:#ffffff}
+h1{font-size:22px;margin:0 0 5px;color:#0f172a}p{margin:6px 0;color:var(--muted)}main{max-width:1400px;width:100%;margin:auto;padding:20px clamp(12px,3vw,32px);flex:1}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,0.05)}
+.controls{display:flex;gap:12px;flex-wrap:wrap;align-items:end}
+.field{display:flex;flex-direction:column;gap:5px;color:var(--muted);font-size:12px}
+input,select,button{background:#ffffff;color:var(--text);border:1px solid #94a3b8;border-radius:8px;padding:9px 10px;font:inherit}
+button{background:#0f766e;color:#ffffff;border-color:#0d9488;cursor:pointer}button:hover{filter:brightness(1.1)}button:disabled{opacity:.5;cursor:default}
+input[type=range]{padding:0;accent-color:var(--accent)}input[type=file]{max-width:100%}
+.status{margin-top:10px;padding:10px 12px;border-radius:8px;background:#f8fafc;color:var(--muted);border:1px solid #e2e8f0;white-space:pre-wrap}
+.status.error{color:#991b1b;background:#fef2f2;border:1px solid #fca5a5}.status.good{color:#166534;background:#f0fdf4;border:1px solid #86efac}
+.meta{display:flex;gap:18px;flex-wrap:wrap;margin-top:12px;color:var(--muted)}.meta strong{color:var(--text)}
+#plot-container{width:100%;height:600px;background:#ffffff;border-radius:10px;border:1px solid var(--line);overflow-y:auto;position:relative}
+#plot{display:block;width:100%}
+#axis{display:flex;justify-content:space-between;gap:8px;padding:4px 64px 0 110px;font-size:11px;color:var(--muted)}
+.small{font-size:12px;color:var(--muted)}
+footer{text-align:center;padding:20px;color:var(--muted);font-size:13px;border-top:1px solid var(--line);background:#ffffff;margin-top:auto}
+@media(max-width:650px){#plot-container{height:450px}.panel{padding:12px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>EEG Viewer</h1>
+  <p>Visualizzatore locale per file EDF / EDF+ standard. Il file viene letto nel browser e non viene caricato online.</p>
+</header>
+<main>
+  <section class="panel">
+    <div class="controls">
+      <label class="field">Apri file EEG (.edf)
+        <input id="file" type="file" accept=".edf,.EDF,.dat,.DAT,application/octet-stream">
+      </label>
+      <label class="field">Durata visualizzata (Zoom temporale)
+        <select id="window"><option value="5">5 secondi</option><option value="10" selected>10 secondi</option><option value="20">20 secondi</option><option value="30">30 secondi</option><option value="60">60 secondi</option></select>
+      </label>
+      <label class="field">Ampiezza / zoom verticale
+        <input id="gain" type="range" min="0.25" max="8" step="0.25" value="1">
+      </label>
+      <button id="back" disabled>← Indietro</button>
+      <button id="forward" disabled>Avanti →</button>
+      <button id="reset" disabled>Inizio</button>
+    </div>
+    <div id="status" class="status">Seleziona un file EDF per visualizzare il tracciato.</div>
+    <div id="meta" class="meta"></div>
+  </section>
+  <section class="panel">
+    <div id="plot-container">
+      <canvas id="plot" aria-label="Tracciato EEG"></canvas>
+    </div>
+    <div id="axis"><span id="t0"></span><span id="scale"></span><span id="t1"></span></div>
+    <p class="small">Nota: questo strumento è destinato alla visualizzazione tecnica del segnale, non alla diagnosi medica.</p>
+  </section>
+  <section class="panel">
+    <strong>Se il tuo file è il .dat Galileo originale</strong>
+    <p>Se viene riconosciuto come GALNT, la pagina segnalerà che non può decodificarlo direttamente senza la specifica del formato. In Galileo NT, seleziona l'esame e cerca <b>Import/Export → File Export (Native, EDF, ASCII)</b>, quindi esporta in EDF e apri il file esportato qui.</p>
+  </section>
+</main>
+<footer>
+  made with ❤️ by lfarricelli
+</footer>
+<script>
+(() => {
+const getEl = id => document.getElementById(id);
+const canvas = getEl('plot'), ctx = canvas.getContext('2d'), container = getEl('plot-container');
+let edf = null, start = 0, loadId = 0;
+
+const PAIRS = ['FP2-F8','F8-T4','T4-T6','T6-O2','FP2-F4','F4-C4','C4-P4','P4-O2','FZ-CZ','CZ-PZ',
+  'FP1-F3','F3-C3','C3-P3','P3-O1','FP1-F7','F7-T3','T3-T5','T5-O1'];
+const ALIAS = {T7:'T3', T8:'T4', P7:'T5', P8:'T6'};
+const ELECTRODE = /^(FP|AF|FT|FC|CP|TP|PO|F|C|T|P|O|A|M)(Z|\d{1,2})$/;
+
+const setStatus = (msg, kind = '') => {
+  getEl('status').textContent = msg;
+  getEl('status').className = 'status ' + kind;
+};
+
+const decodeAscii = bytes => new TextDecoder('ascii').decode(bytes).trim();
+const parseNum = (s, fallback = 0) => {
+  const n = parseFloat(s.trim());
+  return Number.isFinite(n) ? n : fallback;
+};
+
+const formatTime = secs => {
+  const m = Math.floor(secs / 60);
+  const s = Math.floor(secs % 60);
+  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+};
+
+function buildMontage(signals){
+  const info = signals.filter(s => !/ANNOTATIONS/i.test(s.label)).map(sig => {
+    let name = sig.label.toUpperCase().replace(/^EEG[\s:_-]*/, '').replace(/[\s._]/g, '');
+    let ref = '';
+    const m = name.match(/^(.+?)-(REF|LE|AR|AVG|AV|A1|A2|M1|M2)$/);
+    if(m){ name = m[1]; ref = m[2]; }
+    const parts = name.split('-').map(p => ALIAS[p] || p);
+    const eeg = parts.every(p => ELECTRODE.test(p));
+    const u = sig.dimension.trim().toLowerCase();
+    const factor = u === 'mv' ? 1000 : u === 'v' ? 1e6 : 1;
+    if(eeg && factor !== 1){
+      for(let k = 0; k < sig.data.length; k++) sig.data[k] *= factor;
+      sig.dimension = 'µV';
+    }
+    sig.auto = !eeg; // i canali non EEG mantengono una scala propria
+    return {sig, name: parts.join('-'), ref};
+  });
+  if(!info.length) throw Error('Il file non contiene canali di segnale.');
+
+  const used = new Set(), derived = [], missing = [];
+  for(const pair of PAIRS){
+    const ready = info.find(c => c.name === pair);
+    if(ready){ used.add(ready); derived.push(ready.sig); continue; }
+    const [a, b] = pair.split('-');
+    const x = info.find(c => c.name === a), y = info.find(c => c.name === b);
+    if(!x || !y || x.ref !== y.ref || x.sig.rate !== y.sig.rate){ missing.push(pair); continue; }
+    used.add(x); used.add(y);
+    const data = new Float32Array(Math.min(x.sig.data.length, y.sig.data.length));
+    for(let k = 0; k < data.length; k++) data[k] = x.sig.data[k] - y.sig.data[k];
+    derived.push({label: pair, dimension: x.sig.dimension, rate: x.sig.rate, data, auto: false});
+  }
+
+  const warnings = [];
+  if(!derived.length){
+    warnings.push('Montaggio bipolare non riconosciuto: sono mostrati i canali originali.');
+    return {signals: info.map(c => c.sig), warnings};
+  }
+  if(missing.length) warnings.push('Derivazioni non disponibili: ' + missing.join(', '));
+  return {signals: derived.concat(info.filter(c => !used.has(c)).map(c => c.sig)), warnings};
+}
+
+function parseEDF(buffer){
+  const b = new Uint8Array(buffer);
+  if(b.length < 256) throw Error('File troppo corto per essere un EDF valido.');
+  const h = decodeAscii(b.subarray(0,8));
+  if(!/^\d/.test(h)) throw Error('Intestazione EDF non riconosciuta.');
+  const ns = Math.round(parseNum(decodeAscii(b.subarray(252,256))));
+  if(ns < 1 || ns > 512) throw Error('Numero di canali non valido: ' + ns);
+
+  const headerBytes = Math.round(parseNum(decodeAscii(b.subarray(184,192))));
+  const recordCountRaw = decodeAscii(b.subarray(236,244));
+  const recordDuration = parseNum(decodeAscii(b.subarray(244,252)));
+  if(headerBytes < 256 + ns * 256 || headerBytes > b.length || recordDuration <= 0) throw Error('Intestazione EDF incoerente o incompleta.');
+
+  const fields = [
+    ['label',16], ['transducer',80], ['dimension',8], ['pmin',8], ['pmax',8],
+    ['dmin',8], ['dmax',8], ['prefilter',80], ['samples',8], ['reserved',32]
+  ];
+  let offset = 256, cols = {};
+  for(const [name, w] of fields){
+    cols[name] = [];
+    for(let i = 0; i < ns; i++){
+      cols[name].push(decodeAscii(b.subarray(offset, offset + w)));
+      offset += w;
+    }
+  }
+
+  const labels = cols.label.map((x, i) => x || ('Canale ' + (i + 1)));
+  const samples = cols.samples.map(s => Math.round(parseNum(s)));
+  if(samples.some(n => n <= 0 || n > 10000000)) throw Error('Numero di campioni per canale non valido.');
+
+  const bytesPerRecord = samples.reduce((a, v) => a + v, 0) * 2;
+  let records = Math.round(parseNum(recordCountRaw, -1));
+  if(records < 0) records = Math.floor((b.length - headerBytes) / bytesPerRecord);
+  if(records < 1 || headerBytes + records * bytesPerRecord > b.length) throw Error('Dati EDF incompleti o numero di record non valido.');
+
+  const signals = labels.map((label, i) => ({
+    label,
+    dimension: cols.dimension[i] || 'µV',
+    pmin: parseNum(cols.pmin[i], -1),
+    pmax: parseNum(cols.pmax[i], 1),
+    dmin: parseNum(cols.dmin[i], -32768),
+    dmax: parseNum(cols.dmax[i], 32767),
+    samplesPerRecord: samples[i],
+    rate: samples[i] / recordDuration,
+    data: new Float32Array(records * samples[i])
+  }));
+
+  let pos = headerBytes;
+  for(let r = 0; r < records; r++){
+    for(let c = 0; c < ns; c++){
+      const sig = signals[c];
+      const scale = (sig.pmax - sig.pmin) / (sig.dmax - sig.dmin || 1);
+      const base = r * sig.samplesPerRecord;
+      for(let j = 0; j < sig.samplesPerRecord; j++){
+        const raw = (b[pos] | (b[pos+1] << 8));
+        const v = raw & 0x8000 ? raw - 65536 : raw;
+        pos += 2;
+        sig.data[base + j] = sig.pmin + (v - sig.dmin) * scale;
+      }
+    }
+  }
+
+  const montage = buildMontage(signals);
+  if(decodeAscii(b.subarray(192,236)).startsWith('EDF+D'))
+    montage.warnings.unshift('Attenzione: file EDF+D (discontinuo). Le interruzioni non sono rappresentate, quindi i tempi possono essere errati.');
+
+  return {
+    signals: montage.signals,
+    warnings: montage.warnings,
+    records,
+    recordDuration,
+    totalSeconds: records * recordDuration,
+    headerBytes,
+    ns: montage.signals.length,
+    patient: decodeAscii(b.subarray(8, 88)),
+    date: decodeAscii(b.subarray(168, 176)),
+    time: decodeAscii(b.subarray(176, 184))
+  };
+}
+
+function updateTimeIndicator() {
+  const timeEl = getEl('current-time-indicator');
+  if (edf && timeEl) timeEl.innerHTML = '<strong>Posizione:</strong> ' + formatTime(start) + ' / ' + formatTime(edf.totalSeconds);
+}
+
+function draw(){
+  const width = container.clientWidth, height = container.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+  const rowHeight = 75;
+  const h = edf ? Math.max(height, edf.ns * rowHeight + 50) : height;
+  const w = width;
+
+  canvas.width = Math.max(1, Math.floor(w * dpr));
+  canvas.height = Math.max(1, Math.floor(h * dpr));
+  canvas.style.height = h + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+
+  if(!edf){
+    ctx.fillStyle = '#64748b';
+    ctx.font = '14px system-ui';
+    ctx.fillText('Apri un file EDF per visualizzare il segnale', 20, 32);
+    return;
+  }
+
+  const secs = Number(getEl('window').value);
+  start = Math.max(0, Math.min(start, Math.max(0, edf.totalSeconds - secs)));
+  const end = Math.min(edf.totalSeconds, start + secs);
+  updateTimeIndicator();
+
+  // il canvas può essere appena diventato scorrevole: rileggo la larghezza
+  if(container.clientWidth !== w) return draw();
+
+  const left = 110, right = 64, top = 20, bottom = 30, pw = w - left - right;
+  const chHeight = (h - top - bottom) / edf.ns;
+  const gain = Number(getEl('gain').value);
+  const uvPx = chHeight / 200 * gain; // scala comune: 200 µV per riga a zoom 1
+
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 1;
+  for(let t = Math.ceil(start); t <= start + secs; t++){
+    const x = left + pw * (t - start) / secs;
+    ctx.beginPath();
+    ctx.moveTo(x, top);
+    ctx.lineTo(x, h - bottom);
+    ctx.stroke();
+  }
+
+  edf.signals.forEach((sig, index) => {
+    const cy = top + index * chHeight + chHeight / 2;
+    if(index > 0){
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(left, top + index * chHeight);
+      ctx.lineTo(left + pw, top + index * chHeight);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#1e293b';
+    ctx.font = '12px system-ui';
+    ctx.fillText(sig.label, 12, cy + 4, left - 16);
+
+    const from = Math.floor(start * sig.rate);
+    const to = Math.min(sig.data.length, Math.ceil(end * sig.rate));
+    if(to <= from) return;
+
+    // rimozione dell'offset continuo, solo a schermo
+    let mean = 0;
+    for(let i = from; i < to; i++) mean += sig.data[i];
+    mean /= to - from;
+
+    let scale = uvPx;
+    if(sig.auto){
+      let maxAbs = 0;
+      for(let i = from; i < to; i++) maxAbs = Math.max(maxAbs, Math.abs(sig.data[i] - mean));
+      scale = chHeight * 0.4 * gain / (maxAbs || 1);
+      ctx.fillStyle = '#64748b';
+      ctx.fillText('(auto)', 12, cy + 18);
+    }
+
+    const X = i => left + ((i / sig.rate - start) / secs) * pw;
+    const Y = i => cy - (sig.data[i] - mean) * scale;
+    const step = Math.max(1, Math.floor((to - from) / Math.max(1, pw)));
+
+    ctx.strokeStyle = '#0f766e';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(X(from), Y(from));
+    // per ogni pixel disegna minimo e massimo, così i picchi non si perdono
+    for(let i = from; i < to; i += step){
+      let lo = i, hi = i;
+      for(let j = i + 1; j < Math.min(to, i + step); j++){
+        if(sig.data[j] < sig.data[lo]) lo = j;
+        if(sig.data[j] > sig.data[hi]) hi = j;
+      }
+      const a = Math.min(lo, hi), z = Math.max(lo, hi);
+      ctx.lineTo(X(a), Y(a));
+      if(z !== a) ctx.lineTo(X(z), Y(z));
+    }
+    ctx.stroke();
+  });
+
+  // barra di calibrazione
+  const cal = [500,200,100,50,20,10].find(v => v * uvPx <= chHeight) || 10;
+  ctx.strokeStyle = '#991b1b';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(w - 52, top + 4);
+  ctx.lineTo(w - 52, top + 4 + cal * uvPx);
+  ctx.stroke();
+  ctx.fillStyle = '#991b1b';
+  ctx.font = '11px system-ui';
+  ctx.fillText(cal + ' µV', w - 47, top + 14);
+
+  getEl('axis').style.paddingRight = (right + container.offsetWidth - container.clientWidth) + 'px';
+  getEl('t0').textContent = start.toFixed(1) + ' s';
+  getEl('t1').textContent = end.toFixed(1) + ' s';
+  getEl('scale').textContent = 'Griglia 1 s, scala EEG ' + Math.round(200 / gain) + ' µV per riga';
+}
+
+getEl('file').addEventListener('change', async e => {
+  const f = e.target.files?.[0];
+  if(!f) return;
+  const id = ++loadId;
+  edf = null;
+  start = 0;
+  container.scrollTop = 0;
+  for(const b of ['back','forward','reset']) getEl(b).disabled = true;
+  for(const el of ['meta','t0','t1','scale']) getEl(el).textContent = '';
+  setStatus('Lettura del file in corso…');
+  draw();
+  try {
+    const buffer = await f.arrayBuffer(), bytes = new Uint8Array(buffer);
+    if(id !== loadId) return; // nel frattempo è stato scelto un altro file
+    const first = decodeAscii(bytes.subarray(0, Math.min(bytes.length, 80)));
+    if(first.includes('GALNT EEG DATA')){
+      setStatus('Questo è un file nativo GALNT / Galileo EB Neuro. Esporta l’esame da Galileo NT in formato EDF.', 'error');
+      return;
+    }
+    edf = parseEDF(buffer);
+    for(const b of ['back','forward','reset']) getEl(b).disabled = false;
+
+    [['File', f.name], ['Canali', edf.ns], ['Durata', formatTime(edf.totalSeconds)], ['Data/ora', edf.date + ' ' + edf.time]].forEach(([k, v]) => {
+      const d = document.createElement('div');
+      d.innerHTML = '<strong>' + String(k) + ':</strong> ' + String(v).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+      getEl('meta').appendChild(d);
+    });
+    const timeDiv = document.createElement('div');
+    timeDiv.id = 'current-time-indicator';
+    getEl('meta').appendChild(timeDiv);
+
+    setStatus(['File EDF caricato correttamente.', ...edf.warnings].join('\n'), edf.warnings.length ? '' : 'good');
+    draw();
+  } catch(err) {
+    if(id !== loadId) return;
+    edf = null;
+    setStatus('Impossibile leggere il file come EDF: ' + err.message, 'error');
+    draw();
+  }
+});
+
+getEl('window').addEventListener('change', draw);
+getEl('gain').addEventListener('input', draw);
+getEl('back').addEventListener('click', () => { start = Math.max(0, start - Number(getEl('window').value) * .8); draw(); });
+getEl('forward').addEventListener('click', () => { start = Math.min(Math.max(0, edf.totalSeconds - Number(getEl('window').value)), start + Number(getEl('window').value) * .8); draw(); });
+getEl('reset').addEventListener('click', () => { start = 0; draw(); });
+window.addEventListener('resize', draw);
+draw();
+})();
+</script>
+</body>
+</html>
